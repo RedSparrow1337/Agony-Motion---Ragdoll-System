@@ -1,0 +1,7 @@
+Agony Motion 1.0.0 for SPT 4.1.6
+Derived in part from Ragdoll Kinetics 1.2.0 by Hysocs and its local 1.2.2 adaptation.
+Modified sleep interception, project and build scripts. Replaced the animation
+driver with independent procedural joint impulses. No Ragdoll Kinetics DLL required.
+Distributed under the Apache License, Version 2.0. See LICENSE.
+
+Release 1.0.0 follows development build 2.4.4. Changes include Russian and English setting descriptions, runtime cleanup and reduced diagnostic work.
