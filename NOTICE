@@ -1,7 +1,28 @@
-Agony Motion 1.0.0 for SPT 4.1.6
+Agony Motion 1.5.1 for SPT 5.0.0
 Derived in part from Ragdoll Kinetics 1.2.0 by Hysocs and its local 1.2.2 adaptation.
 Modified sleep interception, project and build scripts. Replaced the animation
 driver with independent procedural joint impulses. No Ragdoll Kinetics DLL required.
 Distributed under the Apache License, Version 2.0. See LICENSE.
 
 Release 1.0.0 follows development build 2.4.4. Changes include Russian and English setting descriptions, runtime cleanup and reduced diagnostic work.
+
+Port 1.1.0 updates the client project, loading, patching, settings refresh,
+gait tracking, body lifetime and physics bindings for Unity 6 and IL2CPP.
+
+Version 1.2.0 adds adjustable post-death timing, changes the step, fall and
+ground controllers, and records optional ground movement measurements.
+
+Version 1.3.0 separates gesture cadence and target roll speed from movement force and range.
+
+Version 1.4.0 adds supported turns, curved step placement, unilateral knee buckling and optional diagnostics.
+
+Version 1.4.1 coordinates step turns with knee release and early descent, adds an optional head hit response, and records joint measurements.
+
+Version 1.4.2 revises supported turns, independent shoulder and hip steering, knee selection and movement diagnostics.
+
+Version 1.5.0 adds conditional deep pivots, support scoring, knee feedback,
+trailing and interrupted steps, landing inertia and staggered leg release.
+
+Version 1.5.1 revises pivot eligibility, support timing, weight transfer,
+trailing swing, release and shoulder lead. Adds a bounded chest impulse,
+ground contractions and conditional bidirectional tumbling.

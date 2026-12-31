@@ -1,3 +1,4 @@
+// Agony Motion 2.0.0 for SPT 5.0. Modified for Unity 6 and IL2CPP. See NOTICE.
 using System;
 using EFT.Interactive;
 using UnityEngine;
@@ -5,8 +6,18 @@ using UnityEngine;
 namespace AgonyMotion
 {
     // One short-lived component per affected corpse. No secondary animator.
-    internal sealed partial class Motion : MonoBehaviour
+    internal sealed partial class Motion
     {
+        private readonly BodyDriver _host;
+        private Transform transform => _host.transform;
+        internal Motion(BodyDriver host) => _host = host;
+
+        internal static void StopAll()
+        {
+            foreach (var owner in new System.Collections.Generic.List<Motion>(Owners.Values))
+                owner.Finish();
+        }
+
         // Cache body-space inertia and the anatomical frame once per joint.
         private struct Inertia
         {
@@ -52,6 +63,7 @@ namespace AgonyMotion
                 else configurable.projectionDistance = value;
             }
             internal Region Part;
+            internal float JointRate;
             internal Bank Frame;
             internal int Side;
             private Vector3 _bend, _turn, _lean;
@@ -140,7 +152,7 @@ namespace AgonyMotion
                 float angle = 2f * Mathf.Atan2(delta.w < 0f ? -proj : proj, Mathf.Abs(delta.w));
                 float mobility = _child.Along(invRelative * axis) + _parent.Along(axis);
                 float error = target - angle;
-                float drive = Rhythm.Impulse(error, rate, mobility, dt, _torque);
+                float drive = Rhythm.Impulse(error, rate, mobility, dt, _torque, JointRate);
                 // Effort multiplies the final torque budget and load assistance.
                 // Limit feedback gain on an unloaded joint at high intensity
                 // to avoid reversing its velocity on alternating physics ticks.
@@ -207,7 +219,8 @@ namespace AgonyMotion
                 front = q * _front;
             }
 
-            internal void Steer(Rigidbody body, float desired, float face, float effort, float dt, float turningPower)
+            internal void Steer(Rigidbody body, float desired, float face, float effort, float dt,
+                float rateScale, float forceScale)
             {
                 Axes(body, out Vector3 right, out Vector3 up, out Vector3 front);
                 float horizontal = Mathf.Clamp((.80f - Mathf.Abs(up.y)) * 3f, 0f, 1f);
@@ -226,12 +239,12 @@ namespace AgonyMotion
                 }
                 else
                 {
-                    // Scale angular acceleration as well as target angle. Keep the
-                    // response below unity even at the highest two slider settings.
-                    float rate = Math.Min(7.5f, 5.85f * turningPower);
-                    float wanted = Mathf.Clamp(8f * turningPower * error, -rate, rate);
-                    float gain = Math.Min(.98f, 68f * dt * turningPower * effort) * horizontal;
-                    float cap = Math.Min(7.2f, 320f * dt * turningPower);
+                    // Set the velocity target independently from the impulse
+                    // available to overcome inertia and ground contact.
+                    float rate = Math.Min(7.5f, 5.85f * rateScale);
+                    float wanted = Mathf.Clamp(8f * rateScale * error, -rate, rate);
+                    float gain = Math.Min(.98f, 68f * dt * forceScale * effort) * horizontal;
+                    float cap = Math.Min(7.2f, 320f * dt * forceScale);
                     float dv = Mathf.Clamp((wanted - velocity) * gain, -cap, cap);
                     body.AddTorque(-up * dv, ForceMode.VelocityChange);
                 }
@@ -242,6 +255,7 @@ namespace AgonyMotion
         private int _chestIndex = -1;
         private float _face, _sign, _groundStart;
         private bool _driveReady;
+        private float _pulse, _pulsePeak;
         private float _backSince = -1f, _sideUntil, _sideStart, _retryAt, _rollSide;
         private int _sideTries, _rollAttempts;
 
@@ -255,7 +269,7 @@ namespace AgonyMotion
                 return;
             }
             if (_backSince < 0f) _backSince = now;
-            if (now - _backSince < .14f) return;
+            if (now - _backSince < .14f / _tempo) return;
             // Pick the easier side on every return to the back. When pinned,
             // release for a moment and try the other direction next time.
             _rollSide = _sideTries > 0 ? -_rollSide :
@@ -263,8 +277,8 @@ namespace AgonyMotion
             _sideTries++;
             _rollAttempts++;
             _sideStart = now;
-            _sideUntil = now + 1.65f;
-            _retryAt = _sideUntil + .3f;
+            _sideUntil = now + 1.65f / _tempo;
+            _retryAt = _sideUntil + .3f / _tempo;
             _backSince = -1f;
             _face = 1f;
             _sign = _rollSide;
@@ -277,14 +291,9 @@ namespace AgonyMotion
                 _segments[_chestIndex].Detached || _torso.isKinematic ||
                 _pelvis.isKinematic || _rhythm.Ground <= 0f) return;
             _chestBank.Axes(_torso, out Vector3 right, out Vector3 up, out Vector3 front);
-            if (Mathf.Abs(up.y) > .80f) return;
+            // Ground phase is already validated by Rhythm.Observe.
             if (!_driveReady)
             {
-                // A body propped up on hands or a knee may reach the fallback
-                // timeout above the ground. Postpone the first roll briefly.
-                if (_forwardFall && Time.time - _start - _strideTime < 2.2f &&
-                    Surface(_torso.worldCenterOfMass, out float floor, out _) &&
-                    _torso.worldCenterOfMass.y - floor > .33f) return;
                 _driveReady = true;
                 _groundStart = Time.time - _start;
                 _face = front.y < 0f ? -1f : 1f;
@@ -296,7 +305,10 @@ namespace AgonyMotion
             ChooseSide(front.y, right.y, now);
             bool turning = now < _sideUntil;
             float boost = Math.Max(0f, twist - 1.5f);
-            float turningPower = (.60f + .20f * strength) * (.8f + .2f * Math.Min(twist,1.5f) + .42f * boost);
+            float forceScale = (.60f + .20f * strength) * (.8f + .2f * Math.Min(twist,1.5f) + .42f * boost);
+            // Match the old default and peak torque budgets at Intensity 1 and 3.2.
+            float load = Mathf.Clamp((strength - 1f) / 2.2f, 0f, 1f);
+            forceScale *= 1.20f * (1f - load) + 1.40f * load;
             // Keep a destination through each contraction instead of always
             // reversing to zero. A turn can carry past vertical to the belly.
             if (!turning && _beat != _rhythm.Beat)
@@ -327,25 +339,29 @@ namespace AgonyMotion
                 _hipGoal = _rollGoal * (.85f + delta * .42f);
             }
             float support = Math.Min(1f, 2.15f * _rhythm.Effort) * _rhythm.Ground;
-            float ramp = Mathf.Clamp((Time.time - _start - _groundStart - (_hands != 0 ? .18f : 0f)) * 3f, 0f, 1f);
+            float ramp = Mathf.Clamp(((Time.time - _start - _groundStart) * _tempo - (_hands != 0 ? .18f : 0f)) * 3f, 0f, 1f);
             float drive = Math.Min(1f, .43f * strength + .20f * Math.Min(strength, 1f)) * support * ramp;
             if (turning)
             {
-                float fade = Mathf.Clamp(Math.Min(now - _sideStart, _sideUntil - now) * 4f, 0f, 1f);
+                float fade = Mathf.Clamp(Math.Min(now - _sideStart, _sideUntil - now) * _tempo * 4f, 0f, 1f);
                 float amount = Math.Min(1f, twist) + .14f * boost;
-                float release = Mathf.Clamp((now - _sideStart - .88f) * 2f, 0f, 1f);
+                float release = Mathf.Clamp(((now - _sideStart) * _tempo - .88f) * 2f, 0f, 1f);
                 amount -= boost * .27f * release;
                 _rollGoal = _rollSide * 1.61f * amount;
                 _hipGoal = _rollSide * 1.53f * amount;
                 drive = Math.Min(1f, .54f * Math.Min(1f, strength) + .18f * strength) * fade * amount * _rhythm.Ground;
             }
-            _chestBank.Steer(_torso, _rollGoal, _face, drive, dt, turningPower);
-            _hipBank.Steer(_pelvis, _hipGoal, _face, drive, dt, turningPower);
+            drive *= 1f - .70f * _coast;
+            float accent = _rhythm.LeadingSide * _pulse * (turning ? .50f : 1f);
+            float chestTarget = accent == 0f ? _rollGoal : Mathf.Clamp(_rollGoal + .24f * accent,-3.05f,3.05f);
+            float hipTarget = _hipGoal - .16f * accent;
+            _chestBank.Steer(_torso, chestTarget, _face, drive, dt, _rollRateScale, forceScale);
+            _hipBank.Steer(_pelvis, hipTarget, _face, drive, dt, _rollRateScale, forceScale);
             for (int i = 0; i < _length; i++)
             {
                 ref Segment link = ref _segments[i];
                 if (link.Part != Region.Spine || i == _chestIndex || link.Detached) continue;
-                link.Frame.Steer(link.Body, (_rollGoal + _hipGoal) * .5f, _face, drive * .94f, dt, turningPower);
+                link.Frame.Steer(link.Body, (_rollGoal + _hipGoal) * .5f, _face, drive * .94f, dt, _rollRateScale, forceScale);
             }
         }
 
@@ -358,7 +374,7 @@ namespace AgonyMotion
         private Vector3 _bodyRight;
         private Segment[] _segments;
         private int _length;
-        private float _start, _duration, _expiry, _created, _delay;
+        private float _start, _duration, _expiry, _created;
         private int _birthFrame;
         private string _fatalRound;
 
@@ -370,31 +386,30 @@ namespace AgonyMotion
         // A bullet can hit several body colliders or create multiple
         // fragments. EFT's ammo item ID is common to those impacts.
         private bool _held, _finished;
-        private static readonly System.Collections.Generic.Dictionary<Rigidbody, Motion> Owners =
-            new System.Collections.Generic.Dictionary<Rigidbody, Motion>();
-        private Rigidbody[] _registered;
+        // The sleep callback may supply a different wrapper for the same bone.
+        // Store IDs so destroyed bones can also be removed without touching Unity.
+        private static readonly System.Collections.Generic.Dictionary<ulong, Motion> Owners = new();
+        private System.Collections.Generic.List<ulong> _registered;
 
         internal static bool KeepAwake(Rigidbody part)
         {
-            return part != null && Owners.TryGetValue(part, out Motion owner) &&
+            return part != null && Owners.TryGetValue(part.GetEntityId().GetRawData(), out Motion owner) &&
                 owner != null && owner.ProtectPhysics;
         }
 
         private void ForgetBodies()
         {
             if (_registered == null) return;
-            foreach (var rb in _registered)
-            {
-                if (!ReferenceEquals(rb, null) && Owners.TryGetValue(rb, out Motion owner) &&
-                    ReferenceEquals(owner, this)) Owners.Remove(rb);
-            }
+            foreach (ulong id in _registered)
+                if (Owners.TryGetValue(id, out Motion owner) && ReferenceEquals(owner, this))
+                    Owners.Remove(id);
             _registered = null;
         }
 
         private Rhythm _rhythm;
-        private Func<bool,float,bool> _previous, _guard;
+        private Il2CppSystem.Func<bool,float,bool> _previous, _guard;
         private bool Live => _held && _corpse != null &&
-            _corpse.Ragdoll == _ragdoll && !_ragdoll._isPhysicsDone;
+            _corpse.Ragdoll?.Pointer == _ragdoll.Pointer && !_ragdoll._isPhysicsDone;
         internal bool Holding => Live && !_shot && Plugin.Active.Value && Plugin.Strength.Value > 0f &&
             Time.time < _expiry;
 
@@ -403,13 +418,13 @@ namespace AgonyMotion
         private bool _shot;
         private float _quiet;
         private bool Settling => Live && Plugin.Active.Value &&
-            (_shot || Time.time >= _expiry) && Time.time < _expiry + 15f;
+            (_shot || (Time.time >= _expiry && _expiry - _created >= 13.5f));
         internal bool ProtectPhysics => Holding || Settling;
 
         private static bool Moving(Rigidbody body, bool coarse)
         {
             return body != null && !body.isKinematic &&
-                (body.velocity.sqrMagnitude > (coarse ? .04f : .0049f) ||
+                (body.linearVelocity.sqrMagnitude > (coarse ? .04f : .0049f) ||
                  (!coarse && body.angularVelocity.sqrMagnitude > .1225f));
         }
 
@@ -451,7 +466,7 @@ namespace AgonyMotion
             _corpse = corpse;
             _ragdoll = corpse.Ragdoll;
             var spawners = _ragdoll._rigidbodySpawners;
-            if (spawners == null || spawners.Length == 0 || !isActiveAndEnabled) return false;
+            if (spawners == null || spawners.Length == 0 || !_host.isActiveAndEnabled) return false;
             _segments = new Segment[spawners.Length];
             Rigidbody left = null, right = null, head = null;
             int spines = 0;
@@ -471,7 +486,8 @@ namespace AgonyMotion
                 if (joint == null || joint.connectedBody == null || joint.connectedBody == body) continue;
                 if (part == Region.Spine) spines++;
                 _segments[_length++] = new Segment {
-                    Body = body, Connection = joint, Parent = joint.connectedBody, Side = side, Part = part
+                    Body = body, Connection = joint, Parent = joint.connectedBody, Side = side, Part = part,
+                    JointRate = 1f + .5f * (_tempo - 1f)
                 };
             }
             if (_length == 0) return false;
@@ -513,8 +529,7 @@ namespace AgonyMotion
             lateral.Normalize();
             Vector3 forward = Vector3.Cross(lateral, up).normalized;
             for (int i = 0; i < _length; i++) _segments[i].SetFrame(lateral, up, forward, spines);
-            _delay = Plugin.Delay.Value;
-            _start = Time.time + _delay;
+            _start = Time.time + Plugin.Delay.Value;
             _duration = Plugin.Duration.Value;
             _expiry = _start + _duration;
             if (_pelvis != null)
@@ -529,21 +544,24 @@ namespace AgonyMotion
             }
             _rhythm = new Rhythm(seed, hit);
             _previous = _ragdoll._checkCorpseIsStill;
-            _guard = CheckStill;
+            _guard = new Func<bool, float, bool>(CheckStill);
             _ragdoll._checkCorpseIsStill = _guard;
             _held = true;
             Count++;
-            _registered = new Rigidbody[spawners.Length];
+            _registered = new System.Collections.Generic.List<ulong>(spawners.Length);
             for (int i = 0; i < spawners.Length; i++)
             {
                 if (spawners[i] == null) continue;
                 var rb = spawners[i].Rigidbody;
                 if (rb == null) continue;
-                _registered[i] = rb;
-                Owners[rb] = this;
+                ulong id = rb.GetEntityId().GetRawData();
+                _registered.Add(id);
+                Owners[id] = this;
             }
             if (Plugin.Diagnostics.Value)
-                Plugin.Log.LogInfo($"Motion started: {_length} joints, {Count} active bodies, {hit}, {_rhythm.Style}");
+                Plugin.Events.LogInfo($"Motion started: {_length} joints, {Count} active bodies, {hit}, {_rhythm.Style}, " +
+                    $"id={_seed}, tempo={_tempo:F2}, intensity={Plugin.Strength.Value:F2}, " +
+                    $"twist={Plugin.Twist.Value:F2}, duration={_duration:F2}, timeScale={Time.timeScale:F2}, fixedDt={Time.fixedDeltaTime:F4}");
             return true;
         }
 
@@ -568,7 +586,7 @@ namespace AgonyMotion
         private bool CheckStill(bool sleeping, float elapsed)
         {
             if (ProtectPhysics) return false;
-            return _previous != null ? _previous(sleeping, elapsed) : sleeping;
+            return _previous != null ? _previous.Invoke(sleeping, elapsed) : sleeping;
         }
 
         private void PropagateDetachment()
@@ -585,15 +603,9 @@ namespace AgonyMotion
             }
         }
 
-        private void FixedUpdate()
+        internal void Tick()
         {
-            if (!Holding)
-            {
-                RestoreMass();
-                if (Settling) { ReleaseFooting(); Settle(); }
-                else Finish();
-                return;
-            }
+            if (!Holding) { RestoreMass(); if (Settling) Settle(); else Finish(); return; }
             float now = Time.time;
             if (now < _start) return;
             float dt = Time.fixedDeltaTime;
@@ -609,7 +621,7 @@ namespace AgonyMotion
                 {
                     Vector3 hip = _pelvis.worldCenterOfMass;
                     drop = _hipHeight - hip.y + (_striding ? _supportFloor - _baseFloor : 0f);
-                    speed = _pelvis.velocity.y;
+                    speed = _pelvis.linearVelocity.y;
                     tilt = (_pelvis.rotation * _bodyRight).y;
                     if (_torso != null)
                     {
@@ -621,16 +633,17 @@ namespace AgonyMotion
                 // the chest is still in the air. Let the fall finish before
                 // the ground gestures start, especially at high Body twist.
                 bool checkGround = _forwardFall && _torso != null && age - _strideTime < 1.48f;
-                if (!checkGround || (!_striding && (upright < .46f || drop > .48f) &&
+                if (!checkGround || (!_striding && (upright < .46f || drop > .48f || age >= 1.48f) &&
                     Surface(_torso.worldCenterOfMass, out float floor, out _) &&
                     _torso.worldCenterOfMass.y - floor <= .31f))
                     _rhythm.Observe(age, upright, drop, speed, tilt);
             }
             float strength = Plugin.Strength.Value;
             if (_rhythm.Settled) RestoreMass();
-            _rhythm.Advance(age, _duration, strength, _strideTime, _bullet ? _fallSpeed : 1f);
+            _rhythm.Advance(age, _duration, _strideTime, _tempo);
+            if (_rhythm.Settled && Plugin.Diagnostics.Value && age >= _nextSample) SampleGround(age);
             float effort = strength * _rhythm.Effort;
-            if (now >= _sideUntil && !_striding && !_observing && !(_canFall && !_rhythm.Settled && _fallSpeed != 1f) && !(effort > .001f) && !(_hands != 0 && age < _reachEnd && strength > 0f)) return;
+            if (!_tumbling && now >= _sideUntil && !_striding && !_observing && !(effort > .001f) && !(_hands != 0 && age < _reachEnd && strength > 0f)) return;
             bool lostJoint = false;
             for (int i = 0; i < _length; i++)
             {
@@ -645,9 +658,21 @@ namespace AgonyMotion
             // Detachment is permanent. Recheck descendants only on a new break.
             if (lostJoint) PropagateDetachment();
             if (_observing) ObserveLanding(age);
+            MeasureTurn(age);
             Step(age, dt, strength);
+            ApplyImpact(age, strength);
+            Tumble(age, dt, strength);
+            ContinueTurn(age, dt, strength);
+            _flinch = _headResponse && _canFall && !_rhythm.Settled && !_segments[_chestIndex].Detached
+                ? StumblePlan.Flinch(age * _tempo) : 0f;
+            AssistFold(age);
+            ContactBlend(age);
+            _pulse = _tumbling || !_rhythm.Settled || _chestIndex < 0 || _segments[_chestIndex].Detached ?
+                0f : _rhythm.Contraction * Math.Min(1f,effort) * Math.Min(1f,twist) *
+                Plugin.GroundContractions.Value * (1f - _coast);
+            _pulsePeak = Math.Max(_pulsePeak,_pulse);
+            SampleFall(age);
             Balance(age, dt);
-            Fall(age, dt);
             for (int i = 0; i < _length; i++)
             {
                 ref Segment link = ref _segments[i];
@@ -665,33 +690,35 @@ namespace AgonyMotion
                         link.Part == Region.Elbow ? 2.02f : link.Part == Region.Shoulder ? 1.64f : .91f;
                     pose = new Pose(Math.Min(limit, pose.Bend * scale), pose.Turn * scale, pose.Lean * scale);
                 }
-                // Keep the step effort ceiling through the handoff to gravity.
-                if (_stepCount > 0 && !_rhythm.Settled) power = Math.Min(power, 1.1f);
+                // Limit only active leg support; upper body and released legs remain free.
+                if (_striding && (link.Part == Region.Hip || link.Part == Region.Knee))
+                    power = Math.Min(power, 1.1f + .65f * Math.Max(0f, strength - 1f));
                 if (_chestIndex >= 0 && (link.Part == Region.Elbow || link.Part == Region.Shoulder))
                 {
                     bool reaching = Reaches(link.Side, age);
-                    bool reacted = _bullet && age < .22f && (link.Side == _hurtArm ||
+                    bool reacted = _bullet && age * _tempo < .22f && (link.Side == _hurtArm ||
                         (_part == EBodyPart.Chest && link.Side * _impactSide > .08f));
-                    if (!reaching && Arm(link.Side) == ArmStyle.Loose && _tuck <= .12f && !reacted) continue;
+                    if (!reaching && _flinch <= 0f && Arm(link.Side) == ArmStyle.Loose && _tuck <= .12f && !reacted &&
+                        !(link.Part == Region.Shoulder && _pulse > 0f)) continue;
                     float bend = link.Part == Region.Elbow ?
                         (reaching ? 1.35f : Arm(link.Side) == ArmStyle.Brace ? .78f : .38f) :
                         (reaching ? .64f : Arm(link.Side) == ArmStyle.Low ? .12f : .34f);
                     float free = reaching ? 0f : _rhythm.Ground;
                     pose = new Pose(bend + free * (pose.Bend - bend), pose.Turn * free, pose.Lean * free);
-                    power *= reaching ? .22f : .23f;
+                    power *= reaching ? .55f : .65f;
                 }
                 if (_directed && link.Part == Region.Spine && !_rhythm.Settled)
-                    pose = new Pose(.25f + .39f * Math.Max(0f, _along), pose.Turn * .22f,
-                        pose.Lean * .2f - .26f * _across);
+                    pose = new Pose(pose.Bend + .12f * Math.Max(0f, _along), pose.Turn,
+                        pose.Lean - .12f * _across);
                 if (_striding && (link.Part == Region.Hip || link.Part == Region.Knee || link.Part == Region.Spine))
                     pose = StepPose(link.Part, link.Side, age, pose);
                 if (_bullet && !_rhythm.Settled)
                 {
-                    pose = LocalReaction(link.Part, link.Side, pose, age);
+                    pose = LocalReaction(link.Part, link.Side, pose, age * _tempo);
                     pose = YieldPose(link.Part, link.Side, pose, age, ref power);
                 }
                 if (_forwardFall && !_striding && !_rhythm.Settled && link.Part == Region.Spine)
-                    pose = new Pose(Math.Max(pose.Bend, .76f), pose.Turn * .4f, pose.Lean * .4f);
+                    pose = new Pose(Math.Max(pose.Bend, .76f), pose.Turn, pose.Lean);
                 if (_bullet && !_rhythm.Settled && age < _reactionTime && !_striding)
                 {
                     float x = age / _reactionTime;
@@ -702,9 +729,12 @@ namespace AgonyMotion
                     else if (link.Part == Region.Head)
                         pose = new Pose(pose.Bend + .16f * pulse, pose.Turn - .24f * pulse * _impactSide);
                 }
+                if (_bullet && !_rhythm.Settled && (_shoulderLead != 0f || _buckle > 0f))
+                    pose = StumblePose(link.Part, link.Side, pose, age);
+                if (_flinch > 0f) pose = HeadResponse(link.Part, link.Side, pose);
                 if (now < _sideUntil && twist > 0f && (link.Part == Region.Hip || link.Part == Region.Knee))
                 {
-                    float tuck = Mathf.Clamp(Math.Min(now - _sideStart, _sideUntil - now) * 3f, 0f, 1f) * Math.Min(1f, twist);
+                    float tuck = Mathf.Clamp(Math.Min(now - _sideStart, _sideUntil - now) * _tempo * 3f, 0f, 1f) * Math.Min(1f, twist);
                     bool upper = link.Side == _rollSide;
                     float flex = link.Part == Region.Hip ? (upper ? 1.48f : .45f) : (upper ? 1.91f : .92f);
                     flex *= Mathf.Clamp(.70f + .15f * strength, .65f, 1.16f);
@@ -712,11 +742,32 @@ namespace AgonyMotion
                         pose.Lean * (1f - tuck) - (upper ? .28f * _rollSide * tuck : 0f));
                     power = Math.Max(power, Math.Min(1f, strength) * tuck);
                 }
-                link.Drive(Protect(link.Part, link.Side, pose), power, twist, (_directed || _forwardFall) ? 0f : _rhythm.Balance, dt);
+                TransitionPower(link.Part, link.Side, age, ref power);
+                pose = Protect(link.Part, link.Side, pose);
+                if (_foldRoll > 0f)
+                {
+                    pose = TuckRoll(link.Part, link.Side, pose);
+                    if (link.Part == Region.Hip || link.Part == Region.Knee)
+                        power = Math.Max(power, Math.Min(1f,strength)*_foldRoll);
+                }
+                if (_pulse > 0f)
+                {
+                    bool reaching = link.Part == Region.Shoulder && Reaches(link.Side,age);
+                    pose = _rhythm.Emphasize(link.Part, link.Side, pose, reaching ? _pulse*.28f : _pulse);
+                    if (link.Part == Region.Spine || (link.Part == Region.Shoulder && !reaching))
+                        power *= 1f + .16f * _pulse;
+                }
+                link.Drive(pose, power, twist, (_directed || _forwardFall) ? 0f : _rhythm.Balance, dt);
             }
-            Tip(age, dt, strength);
-            CenterDrop(age, dt, strength);
-            DriveGround(strength, rollStrength, dt);
+            if (!_tumbling)
+            {
+                if (_pitchSide == 0 || _maxPitch < .65f)
+                {
+                    Tip(age, dt, strength);
+                    if (_forwardFall) CenterDrop(age, dt, strength);
+                }
+                DriveGround(strength, rollStrength, dt);
+            }
             Hands(age, dt, _striding ? Math.Min(1f, strength) : strength);
         }
 
@@ -731,20 +782,31 @@ namespace AgonyMotion
                 Count--;
                 if (_shot)
                     for (int i = 0; i < _length; i++) _segments[i].LimitStretch(true);
-                if (_ragdoll != null && _ragdoll._checkCorpseIsStill == _guard)
+                if (_ragdoll != null && _ragdoll._checkCorpseIsStill?.Pointer == _guard.Pointer)
                     _ragdoll._checkCorpseIsStill = _previous;
                 if (Plugin.Diagnostics.Value)
-                    Plugin.Log.LogInfo($"Motion ended: id={_seed}, part={_part}, source={_directionSource}, " +
+                    Plugin.Events.LogInfo($"Motion ended: id={_seed}, part={_part}, source={_directionSource}, " +
                         $"hipSpeed={_hipSpeedAtHit:F3}, sampledSpeed={_recentVelocity.magnitude:F3}, speed={_motionSpeed:F2}, " +
                         $"along={_along:F2}, across={_across:F2}, impulse={_appliedImpulse:F3}, " +
                         $"forwardSetting={_forwardSetting:F1}, forwardFall={_forwardFall}, front={_startFace:F2}, " +
                         $"starts={_strideIndex+1}, clearSteps={_clearSteps}, sideSteps={_sideSteps}, " +
                         $"pairs={_stepPairs}, firstPair={_firstPair}, sidePairs={_sidePairs}, closeOpenPairs={_closeOpenPairs}, " +
                         $"plants={_plants}, ikTicks={_ikTicks}, rolls={_rollAttempts}, transfers={_transfers}, stop={_exit}, cause={_yieldReason ?? _exit}, " +
-                        $"stumble={_strideTime:F2}s, travel={_distance:F2}m, maxSlip={_peakSlip:F3}m");
+                        $"stumble={_strideTime:F2}s, travel={_distance:F2}m, maxSlip={_peakSlip:F3}m, " +
+                        $"hipYawDeg={_stepHipYaw * Mathf.Rad2Deg:F1}, pathDeg={_pathYaw * 57.29578f:F1}, bucklePeak={_peakBuckle:F2}, " +
+                        $"turnFinalGoalDeg={_stumble.Goal * Mathf.Rad2Deg:F1}, chestStepDeg={_stepChestYaw * Mathf.Rad2Deg:F1}, maxSplitDeg={_maxLead:F1}, " +
+                        $"hipFallDeg={_hipYaw * Mathf.Rad2Deg:F1}, chestFallDeg={_chestYaw * Mathf.Rad2Deg:F1}, carrySec={_carrySeconds:F3}, headResponse={_headResponse}, " +
+                        $"chestLeadDeg={_peakAhead * Mathf.Rad2Deg:F1}, finalLeg={_stumble.Leg}, finalStep={(_stumble.Leg == 0 ? 0 : _stumble.Step+1)}, kneeSwitched={_kneeSwitched}, " +
+                        $"supportFlexDeg={_supportFlex:F1}, otherFlexDeg={_otherFlex:F1}, kneeAt={_kneeAt:F3}, kneeStartDeg={_kneeStart:F1}, kneePeakDeg={_kneePeak:F1}, leftFlexDeg={_leftFlex:F1}, rightFlexDeg={_rightFlex:F1}, " +
+                        $"deepPlan={_deep}, plannedFinal={_stepCount}, pivotLoad={_peakPivotLoad:F2}, swingLag={_peakLag:F2}, cutStep={_cutStep}, " +
+                        $"supportBias={_supportBias:F1}, foldAssist={_peakAssist:F2}, coastPeak={_maxCoast:F2}, lateLeg={_lateLeg}, " +
+                        $"pushSetting={_pushSetting:F2}, rawImpulse={_rawImpulse:F3}, chestKickMps={_kickApplied:F3}, sinkPeak={_sinkPeak:F2}, contractionPeak={_pulsePeak:F2}, " +
+                        $"lateSupport={_lateSupport}, tumbleSelected={_tryTumble}, tumbleEnd={_rollEnd}, pitchSide={_pitchSide}, pitchDeg={_maxPitch*Mathf.Rad2Deg:F1}, hipOverChestM={_inversion:F3}, " +
+                        $"tempo={_tempo:F2}, groundAt={_rhythm.GroundAt:F3}, groundSamples={_groundSamples}, " +
+                        $"armRadSec={_armRate.Mean:F2}, legRadSec={_legRate.Mean:F2}, trunkRadSec={_trunkRate.Mean:F2}, followUp={_shot}");
             }
             _fatalRound = null;
-            _guard = null;
+            _previous = _guard = null;
             _segments = null;
             _length = 0;
             _anchor = _pelvis = _torso = null;
@@ -757,10 +819,12 @@ namespace AgonyMotion
             if (_finished) return;
             _finished = true;
             Release();
-            Destroy(this);
+            if (_host != null)
+            {
+                _host.Controller = null;
+                UnityEngine.Object.Destroy(_host);
+            }
         }
 
-        private void OnDisable() => Finish();
-        private void OnDestroy() => Release();
     }
 }

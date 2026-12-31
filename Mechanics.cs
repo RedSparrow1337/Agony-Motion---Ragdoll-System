@@ -1,3 +1,4 @@
+// Agony Motion 2.0.0 for SPT 5.0. Modified for Unity 6 and IL2CPP. See NOTICE.
 using System;
 using UnityEngine;
 
@@ -34,15 +35,19 @@ namespace AgonyMotion
             float tilt = Vector3.Dot(axis, _facingAtHit) / span;
             float target = Mathf.Clamp((axis.y / span - .18f) * 7f, -2f, 4.7f);
             if (tilt < 0f) target = 4.7f;
-            float relative = Vector3.Dot(_torso.velocity - _pelvis.velocity, tangent);
+            if (target > 0f) target *= _tempo;
+            float relative = Vector3.Dot(_torso.linearVelocity - _pelvis.linearVelocity, tangent);
             float inertia = 1f / (1f / _torso.mass + 1f / _pelvis.mass);
             Vector3 impulse = tangent * (weight * inertia * Mathf.Clamp(target * span - relative, -40f * dt, 72f * dt));
             _torso.AddForce(impulse, ForceMode.Impulse);
             _pelvis.AddForce(-impulse, ForceMode.Impulse);
             _chestBank.Axes(_torso, out _, out _, out Vector3 front);
             Vector3 alignment = Vector3.Cross(front, -Vector3.up);
-            Vector3 delta = alignment * 5f - _torso.angularVelocity;
+            Vector3 delta = alignment * (5f * _tempo) - _torso.angularVelocity;
             delta = Vector3.ProjectOnPlane(delta, front);
+            // During the handoff the yaw controller owns world-up rotation.
+            // Pitch and roll still align the chest with the floor.
+            delta.y *= 1f - _carryTurn;
             float limit = 148f * dt;
             if (delta.sqrMagnitude > limit*limit) delta = delta.normalized * limit;
             _torso.AddTorque(delta * weight, ForceMode.VelocityChange);
@@ -68,8 +73,9 @@ namespace AgonyMotion
             float weight = Mathf.Clamp((window-age)*6f,0f,1f) * Math.Min(1f, strength);
             if (_forwardFall)
             {
-                if (!_directed) AbsorbSway(_pelvis, dt, .65f * weight);
-                FoldForward(dt, weight * (.82f + .28f * _yield));
+                if (!_directed) AbsorbSway(_pelvis, dt, .20f * weight);
+                float blend = 1f - .36f * _carryTurn - .22f * _flinch;
+                FoldForward(dt, weight * blend * (.82f + .28f * _yield));
                 return;
             }
             weight *= .35f + .4f * _reserve;
@@ -91,7 +97,7 @@ namespace AgonyMotion
 
         private static void AbsorbSway(Rigidbody body, float dt, float weight)
         {
-            Vector3 sway = Vector3.ProjectOnPlane(body.velocity, Vector3.up);
+            Vector3 sway = Vector3.ProjectOnPlane(body.linearVelocity, Vector3.up);
             Vector3 brake = -sway * Math.Min(1f, 27f * dt);
             float cap = 24f * dt;
             if (brake.sqrMagnitude > cap*cap) brake = brake.normalized * cap;
@@ -146,13 +152,11 @@ namespace AgonyMotion
             if (!_ragdoll._hasImpulse) return;
             var bone = _ragdoll._impulseRigidbodySpawner?.Rigidbody;
             float mass = bone != null ? Positive(bone.mass) : 0f;
-            // EFT still applies the impulse at the original contact. Never
-            // create a hit for an absent bone or amplify a small impulse.
-            float cap = Math.Min(3f, .42f * mass);
             float size = Positive(_ragdoll._impulseThrust);
-            float direction = _ragdoll._impulseDirection.magnitude;
-            float thrust = direction > .0001f && cap > 0f ?
-                Math.Min(size, cap / direction) * _shock * pushSetting : 0f;
+            float direction = Positive(_ragdoll._impulseDirection.magnitude);
+            _rawImpulse = Positive(size * direction);
+            float thrust = direction > .0001f ?
+                Dynamics.LocalImpulse(_rawImpulse, mass, _shock, pushSetting) / direction : 0f;
             _appliedImpulse = thrust > 0f ? thrust * direction : 0f;
             _ragdoll._impulseThrust = thrust;
         }
@@ -204,7 +208,7 @@ namespace AgonyMotion
             if (upper < .20f || upper > .68f || lower < .20f || lower > .68f ||
                 aim.sqrMagnitude < .04f) return;
             Vector3 axis = aim.normalized;
-            Vector3 forward = _heading * _along - _lateral * _across;
+            Vector3 forward = KneeForward;
             Vector3 pole = Vector3.ProjectOnPlane(forward, axis);
             if (pole.sqrMagnitude < .04f) return;
             float reach = Mathf.Clamp(aim.magnitude, Mathf.Abs(upper - lower) + .035f, upper + lower - .004f);
@@ -243,7 +247,7 @@ namespace AgonyMotion
         {
             if (!Plugin.Diagnostics.Value || _recorded == _strideIndex) return;
             _recorded = _strideIndex;
-            Plugin.Log.LogInfo($"Gait: id={_seed}, n={_strideIndex+1}, leg={_swingSide}, mode={(_shuffle ? (_opening ? "open" : "close") : (_backStep ? "back" : "forward"))}, result={result}, phase={_stepPhase:F2}, fromLead={Vector3.Dot(_swingFrom - _stancePoint, _heading):F3}, reach={_footReach:F3}, lift={_clearance:F3}, advance={advance:F3}, lead={lead:F3}, width={_widthAtLift:F3}/{width:F3}, gap={gap:F3}, at={Time.time - _start:F3}, swing={Time.time - _start - _swingStart:F3}, singleSupport={_singleSupport:F3}, drop={HipDrop():F3}, ik={_ikValid}, hip={Vector3.Dot(_pelvis.worldCenterOfMass - foot, _heading):F3}");
+            Plugin.Events.LogInfo($"Gait: id={_seed}, n={_strideIndex+1}, leg={_swingSide}, mode={(_shuffle ? (_opening ? "open" : "close") : (_backStep ? "back" : "forward"))}, result={result}, arc={_arc:F3}, yawDeg={_hipYaw * Mathf.Rad2Deg:F1}, chestDeg={_chestYaw * Mathf.Rad2Deg:F1}, phase={_stepPhase:F2}, fromLead={Vector3.Dot(_swingFrom - _stancePoint, _heading):F3}, reach={_footReach:F3}, lift={_clearance:F3}, advance={advance:F3}, lead={lead:F3}, width={_widthAtLift:F3}/{width:F3}, gap={gap:F3}, at={Time.time - _start:F3}, swing={Time.time - _start - _swingStart:F3}, singleSupport={_singleSupport:F3}, drop={HipDrop():F3}, ik={_ikValid}, hip={Vector3.Dot(_pelvis.worldCenterOfMass - foot, _heading):F3}");
         }
 
         private void RecordInterrupted()

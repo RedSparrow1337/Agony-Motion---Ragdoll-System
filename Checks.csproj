@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <OutputType>Exe</OutputType>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../Client/StumblePlan.cs" />
+    <Compile Include="../Client/Rhythm.cs" />
+    <Compile Include="../Client/Stumble.cs" />
+    <Compile Include="../Client/Recovery.cs" />
+    <Compile Include="../Client/Dynamics.cs" />
+    <Compile Include="../Client/HeadReaction.cs" />
+    <Compile Include="../Client/FallLog.cs" />
+  </ItemGroup>
+</Project>

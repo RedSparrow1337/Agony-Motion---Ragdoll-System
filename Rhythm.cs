@@ -1,3 +1,4 @@
+// Agony Motion 2.0.0. Adjustable gesture and joint rates. See NOTICE.
 using System;
 
 namespace AgonyMotion
@@ -28,11 +29,29 @@ namespace AgonyMotion
         private float _mix, _pull, _other, _curl, _roll, _extend, _reach, _tuck, _lift;
         internal float Effort, Balance;
         internal float Ground => _mix;
-        internal float HandReach;
+        internal float HandReach, Contraction;
+        // A brief leading shoulder contraction followed by a pelvic response
+        // inside the existing beat. No extra clock or change to pauses.
+        internal Pose Emphasize(Region part, int side, Pose pose, float amount)
+        {
+            if (!(amount > 0f)) return pose;
+            float hand = side == _freeSide ? 1f : .45f;
+            return part switch
+            {
+                Region.Spine => new Pose(Math.Min(1.09f,pose.Bend+.19f*amount),
+                    pose.Turn+.14f*_freeSide*amount, pose.Lean-.10f*_freeSide*amount),
+                Region.Hip => new Pose(Math.Min(1.94f,pose.Bend+.16f*amount*hand),
+                    pose.Turn-.11f*_freeSide*amount, pose.Lean),
+                Region.Shoulder => new Pose(Math.Min(1.64f,pose.Bend+.29f*amount*hand),
+                    pose.Turn-.18f*side*amount, pose.Lean-.14f*side*amount),
+                _ => pose
+            };
+        }
         internal int Beat { get; private set; }
         internal int LeadingSide => _freeSide;
         internal Gesture Style { get; private set; }
         internal bool Settled { get; private set; }
+        internal float GroundAt => Settled ? _landed : -1f;
 
         internal static uint Mix(uint x)
         {
@@ -108,12 +127,18 @@ namespace AgonyMotion
             => Smooth((t - start) / (top - start)) * Smooth((end - t) / (end - leave));
 
         private float _lastGroundTime, _extraPhase;
-        internal void Advance(float time, float duration, float strength = 1f, float stride = 0f, float fallSpeed = 1f)
+        // The default and fastest settings retain their 1.2.0 cadence.
+        // Only the tempo sampled at death drives the clock, even if the
+        // player changes Intensity while a gesture is in progress.
+        internal static float FastRange(float tempo) =>
+            Math.Max(0f, tempo - Plugin.StandardTempo) / (Plugin.MaxTempo - Plugin.StandardTempo);
+
+        internal void Advance(float time, float duration, float stride, float tempo)
         {
-            Effort = Balance = 0f;
+            Effort = Balance = Contraction = 0f;
             if (!(time >= 0f && time < duration)) return;
-            float t = (Math.Min(time, stride) * .22f + Math.Max(0f, time - stride) * fallSpeed) * _pace;
-            _mix = _prone ? 1f : Settled ? Smooth((time - _landed) / .32f) : 0f;
+            float t = (Math.Min(time, stride) * .22f + Math.Max(0f, time - stride)) * _pace * tempo;
+            _mix = _prone ? 1f : Settled ? Smooth((time - _landed) * tempo / .32f) : 0f;
             Balance = Smooth((.78f - t) / .46f) * (1f - _mix);
             _shock = Pulse(t, 0f, .10f, .14f, .35f);
             _knee = Smooth(t / (_legHit ? .28f : .43f));
@@ -121,19 +146,21 @@ namespace AgonyMotion
             _brace = Pulse(t, .38f, .68f, .76f, 1.18f);
             _tip = Smooth((t - .22f) / .57f);
             _hand = Smooth(t / .25f);
-            float fall = Smooth(time / .09f) * Smooth((1.55f - t) / .58f);
+            float fall = Smooth(time * tempo / .09f) * Smooth((1.55f - t) / .58f);
             if (!Settled) { Effort = fall * Smooth((duration - time) / .35f); return; }
 
             // Split long settings into roughly seven-second sequences.
             // Every transition is at zero effort. No extra arrays or timers.
             float progress = (time - _landed) / Math.Max(.7f, duration - _landed);
             int count = Math.Max(1, (int)((duration - _landed + 3.5f) / 7f));
-            // Integrate tempo changes so moving the slider during a raid
-            // cannot rewind the gesture or jump ahead by several beats.
+            // Retain the old order of floating point operations at 1.40.
+            // The former top setting contributed (3.2 - 1) * 0.60 extra cycles.
             float dt = Math.Max(0f, time - Math.Max(_lastGroundTime, _landed));
             _lastGroundTime = time;
-            _extraPhase += dt * (strength - 1f) * .60f * count / Math.Max(.7f, duration - _landed);
-            float phase = Math.Max(0f, progress * count + _extraPhase);
+            _extraPhase += dt * (2.2f * FastRange(tempo)) * .60f * count / Math.Max(.7f, duration - _landed);
+            // Play more gestures inside the same lifetime. Fatigue and the
+            // final fade still follow elapsed seconds, even after a late fall.
+            float phase = Math.Max(0f, progress * count + _extraPhase) * tempo;
             int index = (int)phase;
             while (_sequence < index)
             {
@@ -244,6 +271,8 @@ namespace AgonyMotion
                 _follow = .94f * first + .79f * last;
                 _curl = first + .74f * second + .33f * last;
             }
+            Contraction = _mix * (Pulse(u,.022f,.089f,.113f,.228f) +
+                .83f * Pulse(u,.374f,.445f,.48f,.592f) + .57f * Pulse(u,.718f,.779f,.80f,.91f));
             float fatigue = count == 1 ? 1f : 1f - .42f * Smooth(progress);
             float ground = fatigue * _weight * Math.Min(1f, first + .85f * second + .53f * last + .44f * _extend);
             Effort = ((1f - _mix) * fall + _mix * ground) * Smooth((duration - time) / .48f);
@@ -307,12 +336,12 @@ namespace AgonyMotion
         }
 
         internal static float Impulse(float error, float velocity, float inverseInertia,
-            float dt, float limit)
+            float dt, float limit, float jointRate)
         {
             if (!(dt > 0f && inverseInertia > .00001f && limit > 0f) ||
                 float.IsNaN(error) || float.IsNaN(velocity) ||
                 float.IsInfinity(error) || float.IsInfinity(velocity)) return 0f;
-            float speed = Math.Max(-6.5f, Math.Min(6.5f, error * 16f));
+            float speed = Math.Max(-6.5f, Math.Min(6.5f, error * 16f)) * jointRate;
             float delta = (speed - velocity) * Math.Min(.82f, dt * 33f);
             float cap = limit * Math.Min(.04f, dt);
             return Math.Max(-cap, Math.Min(cap, delta / inverseInertia));

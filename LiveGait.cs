@@ -1,5 +1,8 @@
+// Agony Motion 2.0.0 for SPT 5.0. Modified for Unity 6 and IL2CPP. See NOTICE.
 using System;
-using System.Runtime.CompilerServices;
+using System.Collections.Generic;
+using System.Reflection;
+using SPTushonka.Reflection.Patching;
 using EFT;
 using HarmonyLib;
 using UnityEngine;
@@ -7,9 +10,11 @@ using UnityEngine;
 namespace AgonyMotion
 {
     // Observe the visible rig only. The game retains ownership of its Animator.
-    [HarmonyPatch(typeof(Player), nameof(Player.LateUpdate))]
-    internal static class LiveGait
+    internal sealed class LiveGait : ModulePatch
     {
+        protected override MethodBase GetTargetMethod() =>
+            AccessTools.Method(typeof(Player), nameof(Player.LateUpdate), Type.EmptyTypes);
+
         private sealed class Trace
         {
             internal Transform Hip, Left, Right;
@@ -19,7 +24,23 @@ namespace AgonyMotion
             internal bool Valid;
         }
 
-        private static readonly ConditionalWeakTable<Player, Trace> Tracks = new ConditionalWeakTable<Player, Trace>();
+        // Managed wrappers can change between callbacks. Key by the Unity entity.
+        private static readonly Dictionary<ulong, Trace> Tracks = new();
+        private static readonly List<ulong> Stale = new();
+        internal static void Clear() => Tracks.Clear();
+
+        internal static void Prune()
+        {
+            float now = Time.time;
+            foreach (var pair in Tracks)
+            {
+                float age = now - pair.Value.At;
+                if (age < 0f || age > 2f || pair.Value.Hip == null) Stale.Add(pair.Key);
+            }
+            foreach (ulong key in Stale) Tracks.Remove(key);
+            Stale.Clear();
+        }
+
         private static bool _reported;
 
         private static Transform Find(Transform parent, string part, int depth)
@@ -34,11 +55,11 @@ namespace AgonyMotion
             return null;
         }
 
-        [HarmonyPostfix]
+        [PatchPostfix]
         private static void After(Player __instance)
         {
-            if (!Plugin.Active.Value || Plugin.Chance.Value <= 0f || Plugin.Strength.Value <= 0f ||
-                __instance == null) return;
+            if (!Plugin.Active.Value || Plugin.StumbleChance.Value <= 0f || __instance == null) return;
+            ulong id = __instance.GetEntityId().GetRawData();
             try
             {
                 if (!__instance.IsAI || __instance.IsYourPlayer || __instance.HealthController == null ||
@@ -46,14 +67,13 @@ namespace AgonyMotion
                 var bones = __instance.PlayerBones;
                 var hip = bones?.Pelvis?.Original;
                 if (hip == null) return;
-                if (!Tracks.TryGetValue(__instance, out Trace t) || t.Hip != hip)
+                if (!Tracks.TryGetValue(id, out Trace t) || t.Hip != hip)
                 {
                     if (bones.LeftThigh1?.Original == null || bones.RightThigh1?.Original == null) return;
                     t = new Trace { Hip = hip };
                     t.Left = Find(Find(bones.LeftThigh1.Original, "calf", 4), "foot", 4);
                     t.Right = Find(Find(bones.RightThigh1.Original, "calf", 4), "foot", 4);
-                    Tracks.Remove(__instance);
-                    Tracks.Add(__instance, t);
+                    Tracks[id] = t;
                 }
                 if (t.Left == null || t.Right == null) return;
                 float now = Time.time, dt = now - t.At;
@@ -88,15 +108,14 @@ namespace AgonyMotion
             }
             catch (Exception ex)
             {
-                Tracks.Remove(__instance);
-                if (!_reported) { _reported = true; Plugin.Log.LogError("Leg tracking unavailable: " + ex); }
+                Tracks.Remove(id);
+                if (!_reported) { _reported = true; Plugin.Events.LogError("Leg tracking unavailable: " + ex); }
             }
         }
 
         internal static void Transfer(Player player, Motion m)
         {
-            if (!Tracks.TryGetValue(player, out Trace t)) return;
-            Tracks.Remove(player);
+            if (!Tracks.Remove(player.GetEntityId().GetRawData(), out Trace t)) return;
             float age = Time.time - t.At;
             if (!t.Valid || age < 0f || age > .12f || t.Left == null || t.Right == null) return;
             m.InheritStep(t.Left.position, t.Right.position, t.LV, t.RV, t.Travel, t.Period);

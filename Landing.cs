@@ -1,3 +1,4 @@
+// Agony Motion 2.0.0 for SPT 5.0. Modified for Unity 6 and IL2CPP. See NOTICE.
 using System;
 using UnityEngine;
 
@@ -60,7 +61,7 @@ namespace AgonyMotion
         {
             _observing = false;
             if (Plugin.Diagnostics.Value)
-                Plugin.Log.LogInfo($"Gait observed: id={_seed}, n={_strideIndex+1}, cause={_yieldReason}, result={result}, contact={contact:F3}, height={height:F3}, lift={_clearance:F3}, advance={advance:F3}, lead={lead:F3}, width={_widthAtLift:F3}/{width:F3}");
+                Plugin.Events.LogInfo($"Gait observed: id={_seed}, n={_strideIndex+1}, cause={_yieldReason}, result={result}, contact={contact:F3}, height={height:F3}, lift={_clearance:F3}, advance={advance:F3}, lead={lead:F3}, width={_widthAtLift:F3}/{width:F3}");
         }
     }
 }

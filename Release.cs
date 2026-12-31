@@ -1,3 +1,4 @@
+// Agony Motion 2.0.0 for SPT 5.0. Modified for Unity 6 and IL2CPP. See NOTICE.
 using System;
 using UnityEngine;
 
@@ -13,16 +14,16 @@ namespace AgonyMotion
         private float Progress => (_strideIndex + _stepPhase) / _stepCount;
 
         private float TravelSpeed() =>
-            Vector3.Dot(_pelvis.velocity * .62f + _torso.velocity * .38f, _heading);
+            Vector3.Dot(_pelvis.linearVelocity * .62f + _torso.linearVelocity * .38f, _heading);
 
         // Sample only once. The existing hit, gait and support determine the
         // motion; variation changes the effort available to arrest that fall.
         private void PrepareRecovery()
         {
             float variation = (Rhythm.Mix(_seed ^ 0xC3841u) & 1023) / 1023f;
-            float injury = _part == EBodyPart.Head ? .28f : _weakLeg != 0 ? .20f : 0f;
+            float injury = _part == EBodyPart.Head ? (_headResponse ? .08f : .28f) : _weakLeg != 0 ? .20f : 0f;
             _reserve = Mathf.Clamp(.24f + .86f * variation - .33f * _shock - injury, 0f, 1f);
-            _limp = _reserve < .12f && _shock > .38f && (_weakLeg != 0 || _part == EBodyPart.Head);
+            _limp = !_headResponse && _reserve < .12f && _shock > .38f && (_weakLeg != 0 || _part == EBodyPart.Head);
             _softSide = _weakLeg != 0 ? _weakLeg : Mathf.Abs(_impactSide) > .23f ?
                 (_impactSide > 0f ? 1 : -1) : _rhythm.LeadingSide;
             _yield = .24f + .65f * ((Rhythm.Mix(_seed ^ 0x42a75u) & 1023) / 1023f);
@@ -34,8 +35,8 @@ namespace AgonyMotion
             // Keep the 2.3.1 support window independent of how fast the
             // foot swings. A fast first landing must leave room for the other foot.
             if (_automatic) _strideTime = .72f + .14f * (Rhythm.Mix(_seed ^ 619u) & 255) / 255f;
-            float tempo = Math.Max(cadence, 3.85f + .85f * _pace);
-            if (_running) tempo += .28f;
+            else _strideTime = Math.Max(.185f, _strideTime);
+            float tempo = Mathf.Clamp(cadence, 2.8f, 5.4f);
             _naturalPeriod = Mathf.Clamp(1f / tempo, .185f, .32f);
             _stepCount = Math.Min(4, Math.Max(1, (int)(_strideTime / _naturalPeriod + .5f)));
             if (_motionSpeed < .35f) _stepCount = Math.Min(2, _stepCount);
@@ -53,7 +54,7 @@ namespace AgonyMotion
         private string RecoveryLimit(float dt)
         {
             float drop = HipDrop();
-            float downward = -_pelvis.velocity.y;
+            float downward = -_pelvis.linearVelocity.y;
             float trunk = (_torso.worldCenterOfMass - _pelvis.worldCenterOfMass).normalized.y;
             if (drop > .18f && downward < .8f) _lowHold += dt;
             float slack = Math.Max((drop - .245f) * 7f, (.70f - trunk) * 5f);
@@ -74,7 +75,7 @@ namespace AgonyMotion
                 (_shuffle && !_lastSideLand)) && ++_shortSteps >= 2) return "blocked";
             if (_strideIndex + 1 >= _stepCount) return "complete";
             if (_strideTime - age < Math.Max(.11f, .62f * _naturalPeriod)) return "budget";
-            if (_strideIndex > 0 && TravelSpeed() < .12f && _distance > .025f) return "spent";
+            if (_strideIndex > 0 && TravelSpeed() < .12f && _distance > .025f && !TurningOnFoot) return "spent";
             return null;
         }
 

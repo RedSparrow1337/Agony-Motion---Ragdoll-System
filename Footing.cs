@@ -1,3 +1,5 @@
+// Agony Motion 2.0.0 for SPT 5.0. Modified for Unity 6 and IL2CPP. See NOTICE.
+using Il2CppInterop.Runtime.InteropTypes.Arrays;
 using System;
 using UnityEngine;
 
@@ -9,7 +11,7 @@ namespace AgonyMotion
         private Vector3 _leftFoot, _rightFoot, _leftRate, _rightRate, _recentVelocity;
         private Vector3 _leftLever, _rightLever;
         private float _footDifference, _period, _liftStart, _landingY, _soleHeight, _peakSlip;
-        private static readonly RaycastHit[] GroundHits = new RaycastHit[16];
+        private static readonly Il2CppStructArray<RaycastHit> GroundHits = new Il2CppStructArray<RaycastHit>(16);
 
         internal void InheritStep(Vector3 l, Vector3 r, Vector3 lv, Vector3 rv, Vector3 travel, float period)
         {
@@ -205,10 +207,10 @@ namespace AgonyMotion
             { _tuck = 0f; return; }
             Vector3 trunk = _torso.worldCenterOfMass - _pelvis.worldCenterOfMass;
             float lean = 1f - trunk.normalized.y;
-            float down = Math.Max(0f, -_pelvis.velocity.y);
+            float down = Math.Max(0f, -_pelvis.linearVelocity.y);
             if (_striding)
             {
-                Vector3 v = _pelvis.velocity * .62f + _torso.velocity * .38f;
+                Vector3 v = _pelvis.linearVelocity * .62f + _torso.linearVelocity * .38f;
                 Vector3 load = _pelvis.worldCenterOfMass + trunk * .38f + v * .14f - _stancePoint;
                 float side = Vector3.Dot(load, _lateral) - _crossSlope * .10f;
                 float reach = Vector3.Dot(load, _heading) - _grade * .10f;
